@@ -514,11 +514,13 @@ def clear_chat_history(user_id: int):
 # Gemini AI Engine with Dynamic Fallback
 # -------------------------------------------------------------
 GEMINI_MODELS = [
-    "gemini-3.5-flash",          # フル性能Flash（マルチターン文脈理解・日本語精度最優先）
-    "gemini-2.5-flash",          # 高速Flashフォールバック
-    "gemini-flash-lite-latest",  # 超高速Flash-Lite
-    "gemini-3.5-flash-lite",
-    "gemini-2.5-flash-lite"
+    "gemini-4-hydrogen",         # ① 最新Gemini 4高速フロンティア（利用可能時は最優先）
+    "gemini-3.6-flash",          # ② 3.6世代フルFlash（高精度・安定）
+    "gemini-3.5-flash",          # ③ 3.5世代フルFlash
+    "gemini-3-flash-preview",    # ④ 3.0世代Flash（高速フォールバック）
+    "gemini-flash-lite-latest",  # ⑤ 最新Flash-Lite（超高速フォールバック）
+    "gemini-2.5-flash",          # ⑥ 2.5 Flashフォールバック
+    "gemini-2.5-flash-lite"      # ⑦ 最終フォールバック
 ]
 
 def call_gemini(prompt: str, api_key: str):
@@ -535,7 +537,7 @@ def call_gemini(prompt: str, api_key: str):
     for model_name in GEMINI_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
-        timeout = 7 if "lite" in model_name else 14
+        timeout = 6 if "lite" in model_name else (8 if "gemini-4" in model_name else 14)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as response:
                 res_data = json.loads(response.read().decode("utf-8"))
