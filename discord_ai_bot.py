@@ -425,7 +425,8 @@ def schedule_git_push(commit_msg: str, delay: float = 3.0):
 # -------------------------------------------------------------
 user_sessions = {}
 user_chat_histories = {}
-SESSION_TIMEOUT = 600  # 10分間有効
+user_last_tasks = {}
+SESSION_TIMEOUT = 1800  # 30分間有効
 
 def get_user_session(user_id: int):
     now = time.time()
@@ -442,15 +443,45 @@ def clear_user_session(user_id: int):
     if user_id in user_sessions:
         del user_sessions[user_id]
 
+def set_last_task(user_id: int, task_dict: dict):
+    if not isinstance(task_dict, dict):
+        return
+    user_last_tasks[user_id] = {
+        "id": task_dict.get("id"),
+        "subject": task_dict.get("subject"),
+        "title": task_dict.get("title"),
+        "deadline": task_dict.get("deadline"),
+        "status": task_dict.get("status"),
+        "category": task_dict.get("category"),
+        "priority": task_dict.get("priority"),
+        "memo": task_dict.get("memo"),
+        "createdAt": task_dict.get("createdAt"),
+        "last_action": task_dict.get("last_action", "touched"),
+        "updated_at": time.time()
+    }
+
+def get_last_task(user_id: int):
+    now = time.time()
+    info = user_last_tasks.get(user_id)
+    if not info:
+        return None
+    if now - info.get("updated_at", 0) < SESSION_TIMEOUT:
+        return info
+    del user_last_tasks[user_id]
+    return None
+
+def clear_last_task(user_id: int):
+    if user_id in user_last_tasks:
+        del user_last_tasks[user_id]
+
 def add_chat_history(user_id: int, role: str, content: str):
     """
-    ユーザーとBotの直近のやり取り（直近10分・最大8件）をインメモリに保持
+    ユーザーとBotの直近のやり取り（直近30分・最大16件）をインメモリに保持
     role: "user" | "assistant"
     """
     now = time.time()
     if user_id not in user_chat_histories:
         user_chat_histories[user_id] = []
-    # 有効期限切れ（10分以上経過）をパージ
     user_chat_histories[user_id] = [
         item for item in user_chat_histories[user_id]
         if now - item.get("time", 0) < SESSION_TIMEOUT
@@ -460,9 +491,9 @@ def add_chat_history(user_id: int, role: str, content: str):
         "content": str(content)[:600],
         "time": now
     })
-    # 最大8件（4往復）に制限
-    if len(user_chat_histories[user_id]) > 8:
-        user_chat_histories[user_id] = user_chat_histories[user_id][-8:]
+    # 最大16件（8往復）に制限
+    if len(user_chat_histories[user_id]) > 16:
+        user_chat_histories[user_id] = user_chat_histories[user_id][-16:]
 
 def get_chat_history(user_id: int) -> list:
     now = time.time()
@@ -483,12 +514,11 @@ def clear_chat_history(user_id: int):
 # Gemini AI Engine with Dynamic Fallback
 # -------------------------------------------------------------
 GEMINI_MODELS = [
-    "gemini-flash-lite-latest",  # 常に最新の超高速Flash-Lite（最優先・即答特化）
-    "gemini-3.5-flash-lite",     # 最新3.5世代の超高速Flash-Lite ⚡️
-    "gemini-3.1-flash-lite",     # 3.1 Flash-Lite
-    "gemini-2.5-flash-lite",     # 安定版2.5 Flash-Lite
-    "gemini-flash-latest",       # 最新Flash標準
-    "gemini-2.5-flash"           # 2.5 Flash標準
+    "gemini-3.5-flash",          # フル性能Flash（マルチターン文脈理解・日本語精度最優先）
+    "gemini-2.5-flash",          # 高速Flashフォールバック
+    "gemini-flash-lite-latest",  # 超高速Flash-Lite
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite"
 ]
 
 def call_gemini(prompt: str, api_key: str):
@@ -496,7 +526,8 @@ def call_gemini(prompt: str, api_key: str):
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
             "temperature": 0.2,
-            "maxOutputTokens": 2048
+            "maxOutputTokens": 2048,
+            "responseMimeType": "application/json"
         }
     }).encode("utf-8")
 
@@ -504,7 +535,7 @@ def call_gemini(prompt: str, api_key: str):
     for model_name in GEMINI_MODELS:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
-        timeout = 5 if "lite" in model_name else 8
+        timeout = 7 if "lite" in model_name else 14
         try:
             with urllib.request.urlopen(req, timeout=timeout) as response:
                 res_data = json.loads(response.read().decode("utf-8"))
@@ -552,6 +583,7 @@ def analyze_dialog_with_gemini(user_id: int, user_msg: str, api_key: str, prev_h
 
     session = get_user_session(user_id)
     existing_draft = session.get("draft") if session else None
+    last_task = get_last_task(user_id)
 
     if prev_history is None:
         prev_history = get_chat_history(user_id)
@@ -566,6 +598,7 @@ def analyze_dialog_with_gemini(user_id: int, user_msg: str, api_key: str, prev_h
         history_text = "なし（前回の会話なし）"
 
     uncompleted = [a for a in assignments if a.get("status") != "submitted"]
+    uncompleted.sort(key=lambda x: x.get("createdAt") or "", reverse=True)
     tasks_summary = []
     for t in uncompleted:
         tasks_summary.append({
@@ -573,7 +606,9 @@ def analyze_dialog_with_gemini(user_id: int, user_msg: str, api_key: str, prev_h
             "category": t.get("category"),
             "subject": t.get("subject"),
             "title": t.get("title"),
-            "deadline": t.get("deadline")
+            "deadline": t.get("deadline"),
+            "createdAt": t.get("createdAt"),
+            "memo": t.get("memo")
         })
 
     completed = [a for a in assignments if a.get("status") == "submitted"]
@@ -583,62 +618,91 @@ def analyze_dialog_with_gemini(user_id: int, user_msg: str, api_key: str, prev_h
         for c in completed[:6]
     ]
 
+    last_task_clean = {k: v for k, v in last_task.items() if k != "updated_at"} if last_task else None
+
     prompt = f"""現在は {now_str} です。
 ユーザーは東京理科大学の学生で、学業（LETUS）や個人のタスクを管理しています。
-ユーザーからの発言を自然言語解析し、適切なアクションとスロット（情報）の充足度を判定してください。
+ユーザーからの発言を文脈を踏まえて正確に解析し、適切なアクションを1つ選択してJSONで出力してください。
 
-【直近の会話履歴（過去10分以内・古い順）】:
+【直近の会話履歴（過去30分以内・古い順）】:
 {history_text}
 
-【既存の入力中ドラフト（前回の会話コンテキスト）】:
-{json.dumps(existing_draft, ensure_ascii=False, indent=2) if existing_draft else "なし（新規の発言）"}
+【直前に追加・変更・操作したタスク】:
+{json.dumps(last_task_clean, ensure_ascii=False, indent=2) if last_task_clean else "なし"}
+
+【既存の入力中ドラフト（未確定の下書き）】:
+{json.dumps(existing_draft, ensure_ascii=False, indent=2) if existing_draft else "なし（新規または確定後の会話）"}
 
 【デフォルト締切（今週末・締切未指定時の仮設定用）】:
 {default_deadline_iso} ({default_deadline_display})
 
-【現在の未完了タスク一覧】:
+【現在の未完了タスク一覧（createdAt新しい順）】:
 {json.dumps(tasks_summary, ensure_ascii=False, indent=2)}
 
 【直近で完了したタスク（最新6件・新しい順）】:
 {json.dumps(recent_completed_summary, ensure_ascii=False, indent=2)}
 
-【タスク追加（add）の対話ルール】:
-- タスクに必要な情報:
-  1. `title`: タスクの内容（例: レポート提出、小テスト、シグマ 14-24mm 曇り確認、原稿暗記など）
-  2. `subject`: 科目名または分類（例: 電磁気学、英語、個人、機材、アルバイトなど）。指定がなければ「一般」または「個人」。
+【重要ルール（話が通じるアシスタントとしての振る舞い）】:
+1. **既存タスクの締切や内容の変更は必ず `action: "update"`（絶対に `add` で複製しない）**:
+   - ユーザーが「今週の金曜までにして」「締切を明日に変えて」「さっきの実験のやつタイトル変更して」「メモに〇〇追加して」など、**すでに登録されているタスクの変更**を求めた場合（`既存の入力中ドラフト` が `なし` で、`直前に操作したタスク` や `現在の未完了タスク一覧` に対象タスクが存在する場合）は、**必ず `action: "update"`** を出力し、`target_task_id` に該当ID、`updates` に変更したい項目のみ（他は `null`）を設定してください。
+   - もし「さっき追加したやつ」「これ」「実験のやつ」などと言われ対象が明らかなら、`直前に操作したタスク` や `createdAt` が最も新しい該当タスクを迷わず選んでください。
+   - `action: "add"` は「全く新しいタスクの追加」または「未確定の `既存の入力中ドラフト` の編集」にのみ使います。
+
+2. **削除依頼は即座に `action: "delete"` を実行（くどく聞き返さない）**:
+   - ユーザーが「変更前のやつ消して」「さっきの削除して」「重複してる方消して」「うんそれ消して」「取り消して」など削除を求めている場合、対象タスクが `【直前に操作したタスク】`、`【直近の会話履歴】`、`【現在の未完了タスク一覧】`（例: 同じタイトルが2件あり片方が古い締切、など）から特定できるなら、**確認の聞き返しをせず即座に `action: "delete"` を出力**してください。
+   - 対象IDは `matched_task_ids`（リスト）と `target_task_id`（代表1件）に入れてください。
+   - どうしても対象が2つ以上候補があり絞り込めない場合のみ `action: "chat"` で自然な日本語（内部IDは絶対に書かない）でどちらを消すか聞いてください。
+
+3. **指示語・短い返答の解決**:
+   - 「さっき追加したやつ」「前のやつ」「それ」「実験の」「うん」「そうです」「変更したなら〜」などは、必ず `【直近の会話履歴】` と `【直前に追加・変更・操作したタスク】` と `【現在の未完了タスク一覧】` の `createdAt` から文脈を解決してください。
+   - ユーザーが会話の途中で「名前は？」「それどれ？」のように聞いた場合、直前に話題になっているタスクの正式なタイトルを答えてください（決して「私はあなたのタスク管理AIアシスタントです〜」のような無関係な自己紹介をしてはいけません）。
+
+4. **ユーザーへの返信文 (`reply_text` / `ask_question`) の禁止事項**:
+   - **`custom-2026...` や `letus-...` のような内部システムIDを絶対に返信文に出力しないでください。**
+   - タスクを説明するときは必ず `[科目] タイトル（M/D HH:MM締切）` のように人間が読める表記を使ってください。
+
+【タスク新規追加（`action: "add"`）の対話ルール】:
+- 必要な情報:
+  1. `title`: タスクの内容
+  2. `subject`: 科目名または分類（`08実験`, `03量子力学3`, `個人` など）。指定がなければ「一般」または「個人」。
   3. `deadline`: 締切日時（YYYY-MM-DDTHH:MM:SS 形式）。
   4. `category`: "academic"（大学・授業課題）または "personal"（個人・日常・機材・ToDo）
   5. `priority`: "high" | "medium" | "low"
   6. `memo`: ユーザーの補足や希望
-  7. `is_default_deadline`: 締切がユーザーによって明示されず、デフォルト締切（今週末）を仮設定した場合は true、ユーザーが明示的に日時を指定した場合は false
+  7. `is_default_deadline`: 締切が明示されずデフォルト締切を仮設定した場合は true、ユーザーが日時を指定した場合は false
+- 未確定ドラフトがある場合:
+  - ユーザーが「登録して」「お願い」「はい」「追加して」と承諾したら直前話題のタスクで `action: "add"` を生成する。
+  - 未確定ドラフトに対して締切だけ返信された場合は、既存ドラフトの `title`/`subject` を引き継いで `deadline` を更新し `action: "add"`, `is_ready: true` にする。
+- `is_ready` ルール:
+  - `personal`: 日時未指定ならデフォルト締切（{default_deadline_iso}）を仮設定して `is_default_deadline: true, is_ready: true`。
+  - `academic`: 日時未指定なら `is_ready: false` として `ask_question` で尋ねる（「未定」「適当でいい」と答えた場合はデフォルト締切で `is_ready: true`）。
+- 雑談・相談（`chat`）時でもメモ的にタスク候補があれば `draft` に仮保存可。
 
-- 会話文脈の継承ルール（最重要）:
-  - ユーザーが「タスクとして登録」「お願い」「はい」「追加して」「よろしく」「登録して」などの短い返答や承諾をした場合、直前の【直近の会話履歴】や【既存の入力中ドラフト】から、直前に話題になっていたタスク内容（レンズ確認、片付け、レポート等）を特定し、必ず action: "add" を生成すること。決して「新しいタスクですね！どのようなタスクを追加しますか？」などと白紙で聞き直してはならない。
-  - ユーザーが締切のみを返信した場合（例: 「来週火曜の18時で」「明日の夜まで」など）は、既存のドラフトの title や subject を引き継ぎ、deadline のみを更新して action: "add", is_ready: true を出力すること。
+【サポートされる全アクション一覧】:
+- `"add"`: 新規タスク追加（または未確定ドラフトの更新）
+- `"update"`: 既存タスクの締切・タイトル・科目・優先度・メモの変更
+- `"delete"`: 既存タスクの削除
+- `"complete"`: 既存タスクの完了マーク
+- `"list"`: 未完了タスクの一覧表示
+- `"completed_list"`: 完了済みタスクの一覧表示
+- `"sync"`: LETUS同期
+- `"cancel"`: 未確定ドラフト追加の中止
+- `"chat"`: 質問・確認・雑談
 
-- 締切の決定ルール (`is_ready`):
-  - 個人タスク（category == "personal": 機材チェック、日常ToDo、買い物、個人メモなど）:
-    - ユーザーから明示的な日時指定がない場合: 上記の【デフォルト締切】（{default_deadline_iso}）を `deadline` に自動設定し、`is_default_deadline` を true、`is_ready` を true にしてください。（ユーザーに何度も日時を尋問せず、ワンタップで確定できる確認カードを即座に提示するため）
-    - ユーザーから明示的な日時指定がある場合（例: 「明日」「土曜正午」「10/25」など）: 現在日時 {now_str} を基準に正確に計算して `deadline` にセットし、`is_default_deadline` を false、`is_ready` を true にしてください。
-  - 学業タスク（category == "academic": 大学の課題、レポート提出、小テストなど）:
-    - 締切に関する言及が一切ない場合: `is_ready` を false にし、`ask_question` で締切を優しく質問してください。ただし、ユーザーが「未定」「適当でいい」「特にない」「決まってない」と答えた場合は、デフォルト締切をセットして `is_default_deadline`: true, `is_ready`: true にしてください。
-
-- 雑談・相談（chat）時のドラフト仮生成:
-  - ユーザーが備品点検や作業メモ（例: 「シグマ 14 24 くもり 確認」「本を買う」など）をつぶやき、action: "chat" と判定した場合でも、将来のタスク登録に備えて `draft` フィールドに想定される title（「シグマ 14-24mm 曇り確認」等）, subject（「機材/個人」等）, category（"personal"）を生成して含めてください。
-
-【その他のアクション】:
-- "complete": タスク完了（未完了タスクから一致するIDを特定。複数言及時は matched_task_ids に全て含める）
-- "list": 残りタスク確認（「今のタスク」「課題教えて」など）
-- "completed_list": 完了したタスクの確認（「完了した課題教えて」「最近終わったタスク」など）
-- "sync": LETUS同期
-- "cancel": キャンセル
-- "chat": 質問や雑談
-
-【出力フォーマット（必ずこのJSONのみを出力してください）】:
-```json
+【出力フォーマット（必ずこのJSONオブジェクトのみを出力してください）】:
 {{
-  "action": "add" | "complete" | "list" | "completed_list" | "sync" | "chat" | "cancel",
+  "action": "add" | "update" | "delete" | "complete" | "list" | "completed_list" | "sync" | "chat" | "cancel",
   "is_ready": true | false,
+  "target_task_id": "update または delete の対象タスクID（該当なければ null）",
+  "target_task_title": "update または delete の対象タスク名（該当なければ null）",
+  "updates": {{
+    "title": null,
+    "subject": null,
+    "deadline": null,
+    "category": null,
+    "priority": null,
+    "memo": null
+  }},
   "draft": {{
     "title": "タスク名",
     "subject": "科目または分類",
@@ -648,13 +712,12 @@ def analyze_dialog_with_gemini(user_id: int, user_msg: str, api_key: str, prev_h
     "priority": "high" | "medium" | "low",
     "memo": "詳細メモ"
   }},
-  "ask_question": "不足情報がある場合の質問文",
-  "matched_task_ids": ["completeの場合のIDリスト（複数可）"],
-  "matched_task_id": "completeの場合の代表ID（単一の場合）",
-  "matched_task_title": "completeの場合のタイトル",
-  "reply_text": "自然な返信文"
+  "ask_question": "不足情報がある場合の質問文（内部ID禁止）",
+  "matched_task_ids": ["complete または delete 対象のIDリスト（複数可）"],
+  "matched_task_id": "complete の代表ID（単一の場合）",
+  "matched_task_title": "complete のタイトル",
+  "reply_text": "自然な返信文（内部ID禁止）"
 }}
-```
 
 ユーザーの最新メッセージ: 「{user_msg}」
 """
@@ -716,7 +779,7 @@ class TaskConfirmView(discord.ui.View):
             assignments.append(new_item)
             save_assignments(assignments)
         clear_user_session(self.user_id)
-        clear_chat_history(self.user_id)
+        set_last_task(self.user_id, {**new_item, "last_action": "added"})
 
         schedule_git_push(f"Add task via Discord: {title}", delay=3.0)
 
@@ -725,6 +788,8 @@ class TaskConfirmView(discord.ui.View):
             dl_display = dl_dt.strftime("%Y年%m月%d日(%a) %H:%M")
         except Exception:
             dl_display = dl
+
+        add_chat_history(self.user_id, "assistant", f"タスクを正式に追加しました: [{subject}] {title}（締切: {dl_display}）")
 
         embed = discord.Embed(
             title="✅ タスクを正式に追加しました！",
@@ -866,18 +931,18 @@ async def on_message(message: discord.Message):
         return
 
     user_id = message.author.id
-    has_active_session = (get_user_session(user_id) is not None)
+    has_active_draft = (get_user_session(user_id) is not None)
+    has_active_session = has_active_draft or (get_last_task(user_id) is not None)
 
     if is_mentioned or is_dm or is_task_channel or has_active_session or is_reply_to_bot:
         clean_content = message.content.replace(f"<@{bot.user.id}>", "").strip()
         if not clean_content:
-            await message.reply("👋 何か用事かな？「〜のレポート追加して」「〜終わった」「残りの課題教えて」など何でも話しかけてね！")
+            await message.reply("👋 何か用事かな？「〜のレポート追加して」「締切変更して」「〜終わった」「〜消して」など何でも話しかけてね！")
             return
 
         if clean_content.lower() in ["キャンセル", "cancel", "やめる", "とりけし", "取り消し"]:
-            if has_active_session:
+            if has_active_draft:
                 clear_user_session(user_id)
-                clear_chat_history(user_id)
                 await message.reply("❌ タスクの追加をキャンセルしました。")
                 return
 
@@ -946,6 +1011,170 @@ async def on_message(message: discord.Message):
                     view.message = sent_msg
                     add_chat_history(user_id, "assistant", f"タスク『{title}』の登録確認カードを提示（締切: {dl_display}）")
 
+                # Handle ACTION: UPDATE (edit existing task in-place without duplicating)
+                elif action == "update":
+                    clear_user_session(user_id)
+                    target_id = res.get("target_task_id") or res.get("matched_task_id")
+                    target_title = (res.get("target_task_title") or res.get("matched_task_title") or "").strip()
+                    updates = res.get("updates") or {}
+                    last_t = get_last_task(user_id)
+
+                    updated_target = None
+                    change_logs = []
+                    with DATA_LOCK:
+                        assignments = load_assignments()
+                        if target_id:
+                            updated_target = next((a for a in assignments if str(a.get("id")) == str(target_id)), None)
+                        if not updated_target and target_title:
+                            candidates = [
+                                a for a in assignments
+                                if a.get("status") != "submitted" and (
+                                    a.get("title", "").strip() == target_title
+                                    or target_title in a.get("title", "")
+                                    or (len(a.get("title", "").strip()) >= 4 and a.get("title", "").strip() in target_title)
+                                )
+                            ]
+                            if candidates:
+                                candidates.sort(key=lambda x: x.get("createdAt") or "", reverse=True)
+                                updated_target = candidates[0]
+                        if not updated_target and not target_title and last_t and last_t.get("id"):
+                            updated_target = next((a for a in assignments if str(a.get("id")) == str(last_t.get("id"))), None)
+
+                        if updated_target:
+                            def _fmt_dl(s):
+                                try:
+                                    return datetime.strptime(str(s)[:19], "%Y-%m-%dT%H:%M:%S").strftime("%m/%d(%a) %H:%M")
+                                except Exception:
+                                    return str(s or "未定")
+
+                            if updates.get("deadline"):
+                                old_dl = updated_target.get("deadline")
+                                new_dl = str(updates["deadline"]).strip()
+                                if len(new_dl) == 16:
+                                    new_dl += ":00"
+                                if new_dl != old_dl:
+                                    updated_target["deadline"] = new_dl
+                                    change_logs.append(("⏰ 締切", f"{_fmt_dl(old_dl)} → **{_fmt_dl(new_dl)}**"))
+                            if updates.get("title") and updates["title"] != updated_target.get("title"):
+                                old_val = updated_target.get("title")
+                                updated_target["title"] = updates["title"].strip()
+                                change_logs.append(("📌 タイトル", f"{old_val} → **{updated_target['title']}**"))
+                            if updates.get("subject") and updates["subject"] != updated_target.get("subject"):
+                                old_val = updated_target.get("subject")
+                                updated_target["subject"] = updates["subject"].strip()
+                                change_logs.append(("📚 科目", f"{old_val} → **{updated_target['subject']}**"))
+                            if updates.get("category") in ("academic", "personal") and updates["category"] != updated_target.get("category"):
+                                updated_target["category"] = updates["category"]
+                                change_logs.append(("🏷️ 分類", "📚 学業" if updates["category"] == "academic" else "👤 自分"))
+                            if updates.get("priority") in ("high", "medium", "low") and updates["priority"] != updated_target.get("priority"):
+                                updated_target["priority"] = updates["priority"]
+                                change_logs.append(("🔥 優先度", updates["priority"].upper()))
+                            if updates.get("memo") is not None and updates["memo"] != updated_target.get("memo"):
+                                updated_target["memo"] = str(updates["memo"]).strip()
+                                change_logs.append(("📝 メモ", updated_target["memo"]))
+
+                            if change_logs:
+                                save_assignments(assignments)
+                                set_last_task(user_id, {**updated_target, "last_action": "updated"})
+                                schedule_git_push(f"Update task via Discord: {updated_target.get('title')}", delay=3.0)
+
+                    if updated_target and change_logs:
+                        embed = discord.Embed(
+                            title="✏️ タスクを更新しました！",
+                            description=f"**[{updated_target.get('subject')}]** {updated_target.get('title')}",
+                            color=0x3498db
+                        )
+                        for fname, fval in change_logs:
+                            embed.add_field(name=fname, value=fval, inline=False)
+                        embed.add_field(name="🌐 Webダッシュボード", value="[Task Radarを開く](https://fujitomo1123581321-byte.github.io/task-radar/)", inline=False)
+                        embed.set_footer(text=f"AI Brain: {model_used} | Web同期完了")
+                        await message.reply(embed=embed)
+                        summary_changes = ", ".join([f"{n}: {v}" for n, v in change_logs])
+                        add_chat_history(user_id, "assistant", f"タスク『[{updated_target.get('subject')}] {updated_target.get('title')}』を更新しました（{summary_changes}）")
+                    elif updated_target and not change_logs:
+                        await message.reply(f"💡 **[{updated_target.get('subject')}] {updated_target.get('title')}** はすでにその内容になっています！")
+                    else:
+                        await message.reply("🤔 変更したいタスクが見つかりませんでした。\n「未完了の課題を教えて」と聞いてタスク名を確認してみてください！")
+
+                # Handle ACTION: DELETE
+                elif action == "delete":
+                    clear_user_session(user_id)
+                    raw_ids = []
+                    for mid in (res.get("matched_task_ids") or []):
+                        if mid:
+                            raw_ids.append(str(mid))
+                    if res.get("target_task_id"):
+                        raw_ids.append(str(res.get("target_task_id")))
+                    if res.get("matched_task_id"):
+                        raw_ids.append(str(res.get("matched_task_id")))
+                    delete_id_set = set(raw_ids)
+                    target_title = (res.get("target_task_title") or res.get("matched_task_title") or "").strip()
+                    last_t = get_last_task(user_id)
+
+                    deleted_targets = []
+                    with DATA_LOCK:
+                        assignments = load_assignments()
+                        if delete_id_set:
+                            deleted_targets = [a for a in assignments if str(a.get("id")) in delete_id_set]
+
+                        if not deleted_targets and target_title and len(target_title) >= 3:
+                            matches = [
+                                a for a in assignments
+                                if a.get("title", "").strip() == target_title
+                                or target_title in a.get("title", "")
+                            ]
+                            if len(matches) == 1:
+                                deleted_targets = matches
+
+                        if not deleted_targets and not target_title and last_t and last_t.get("id"):
+                            deleted_targets = [a for a in assignments if str(a.get("id")) == str(last_t.get("id"))]
+
+                        if deleted_targets:
+                            del_ids = {str(a.get("id")) for a in deleted_targets}
+                            new_assignments = [a for a in assignments if str(a.get("id")) not in del_ids]
+                            save_assignments(new_assignments)
+
+                            # Permanently ignore any deleted LETUS tasks so auto-sync doesn't re-import them
+                            cur_ignored = load_ignored_titles(force_remote=True)
+                            ign_changed = False
+                            for dt in deleted_targets:
+                                if dt.get("moodleUid") or dt.get("submissionMethod") == "LETUS":
+                                    if dt.get("title") and dt["title"] not in cur_ignored:
+                                        cur_ignored.append(dt["title"])
+                                        ign_changed = True
+                                    if dt.get("moodleUid") and dt["moodleUid"] not in cur_ignored:
+                                        cur_ignored.append(dt["moodleUid"])
+                                        ign_changed = True
+                            if ign_changed:
+                                save_ignored_titles(cur_ignored)
+
+                            if last_t and str(last_t.get("id")) in del_ids:
+                                clear_last_task(user_id)
+
+                            del_titles = [t.get("title", "無題") for t in deleted_targets]
+                            schedule_git_push(f"Delete task(s) via Discord: {', '.join(del_titles)}", delay=3.0)
+
+                    if deleted_targets:
+                        def _fmt_del_dl(s):
+                            try:
+                                return datetime.strptime(str(s)[:19], "%Y-%m-%dT%H:%M:%S").strftime("%m/%d %H:%M")
+                            except Exception:
+                                return str(s or "未定")
+                        lines = [
+                            f"• **[{t.get('subject', '一般')}]** {t.get('title', '無題')}（締切: {_fmt_del_dl(t.get('deadline'))}）"
+                            for t in deleted_targets
+                        ]
+                        embed = discord.Embed(
+                            title=f"🗑️ タスクを削除しました（{len(deleted_targets)}件）",
+                            description="\n".join(lines),
+                            color=0xe74c3c
+                        )
+                        embed.set_footer(text=f"AI Brain: {model_used} | Webダッシュボードに即時反映済み")
+                        await message.reply(embed=embed)
+                        add_chat_history(user_id, "assistant", f"タスクを削除しました: {', '.join(del_titles)}")
+                    else:
+                        await message.reply("🤔 削除したいタスクが特定できませんでした。\n「未完了の課題を教えて」で一覧をご確認のうえ、どのタスクを消すか教えてください！")
+
                 # Handle ACTION: COMPLETE
                 elif action == "complete":
                     clear_user_session(user_id)
@@ -980,6 +1209,7 @@ async def on_message(message: discord.Message):
 
                         if completed_targets:
                             save_assignments(assignments)
+                            set_last_task(user_id, {**completed_targets[0], "last_action": "completed"})
                             titles = [t.get("title") for t in completed_targets]
                             schedule_git_push(f"Complete task(s) via Discord: {', '.join(titles)}", delay=3.0)
 
@@ -1134,6 +1364,11 @@ async def cmd_help(ctx):
     embed.add_field(
         name="📝 タスクを追加する",
         value="・「明日の18時までに電磁気レポート提出」\n・「締めは土曜正午だけどできれば金曜中に原稿覚える」\n・ボタンでワンタップ確定！",
+        inline=False
+    )
+    embed.add_field(
+        name="✏️ タスクを変更・削除する",
+        value="・「さっきの締切を金曜までにして」\n・「実験のタスク削除して」\n・「変更前のやつ消しといて」",
         inline=False
     )
     embed.add_field(name="✅ タスクを完了にする", value="・「ミニテスト4終わった」\n・「原稿完了」", inline=False)
